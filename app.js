@@ -166,29 +166,49 @@
     setTimeout(function () { el.classList.remove(className); }, ms);
   }
 
-  // A short shower of colourful sparkles and an expanding ring where a cat lands.
-  function burst(el) {
+  // A punchy GPU-composited explosion of flash, shockwave rings, stars & shards.
+  function burst(el, kind) {
     if (reduceMotion || !el) return;
+    var isError = kind === 'error';
     var wrap = document.createElement('span');
-    wrap.className = 'burst';
+    wrap.className = isError ? 'burst burst--error' : 'burst';
+
+    var flash = document.createElement('i');
+    flash.className = 'flash';
+    wrap.appendChild(flash);
+
     var ring = document.createElement('i');
     ring.className = 'ring';
     wrap.appendChild(ring);
-    var sparkColors = ['#FFD84D', '#FF7AB6', '#6BE3FF', '#8FF09B', '#FFA24D', '#FFFFFF'];
-    for (var k = 0; k < 8; k++) {
+
+    var ringOuter = document.createElement('i');
+    ringOuter.className = 'ring ring--outer';
+    wrap.appendChild(ringOuter);
+
+    var sparkColors = isError
+      ? ['#FF5566', '#FF8E53', '#FFD166', '#FFFFFF', '#FF6B9D']
+      : ['#FFD84D', '#FF7AB6', '#6BE3FF', '#8FF09B', '#FFA24D', '#FFFFFF'];
+    var count = isError ? 12 : 14;
+    for (var k = 0; k < count; k++) {
       var s = document.createElement('i');
-      var angle = (Math.PI * 2 * k) / 8 + (Math.random() - .5) * .4;
-      var dist = 24 + Math.random() * 20;
+      var angle = (Math.PI * 2 * k) / count + (Math.random() - .5) * .32;
+      var dist = (isError ? 26 : 32) + Math.random() * 28;
       s.style.setProperty('--dx', (Math.cos(angle) * dist).toFixed(1) + 'px');
       s.style.setProperty('--dy', (Math.sin(angle) * dist).toFixed(1) + 'px');
-      s.style.setProperty('--rot', Math.round(Math.random() * 260 - 130) + 'deg');
-      s.style.animationDelay = Math.round(Math.random() * 50) + 'ms';
-      if (k % 3 === 0) s.className = 'star';
-      else s.style.background = sparkColors[k % sparkColors.length];
+      s.style.setProperty('--rot', Math.round((angle * 180) / Math.PI) + 'deg');
+      s.style.animationDelay = Math.round(Math.random() * 45) + 'ms';
+      if (k % 4 === 0 && !isError) {
+        s.className = 'star';
+      } else if (k % 2 === 1) {
+        s.className = 'shard';
+        s.style.background = sparkColors[k % sparkColors.length];
+      } else {
+        s.style.background = sparkColors[k % sparkColors.length];
+      }
       wrap.appendChild(s);
     }
     el.appendChild(wrap);
-    setTimeout(function () { if (wrap.parentNode) wrap.parentNode.removeChild(wrap); }, 800);
+    setTimeout(function () { if (wrap.parentNode) wrap.parentNode.removeChild(wrap); }, 820);
   }
 
   // New boards arrive as a bouncy, tilted diagonal wave of rounded tiles.
@@ -653,12 +673,56 @@
     container.appendChild(wrap);
   }
 
+  function addFireworks(container) {
+    if (reduceMotion) return;
+    var wrap = document.createElement('div');
+    wrap.className = 'fireworks';
+    var spots = [
+      { left: '16%', top: '22%', delay: 0, color: '#FF7AB6' },
+      { left: '82%', top: '24%', delay: 220, color: '#6BE3FF' },
+      { left: '22%', top: '76%', delay: 480, color: '#FFD84D' },
+      { left: '78%', top: '72%', delay: 720, color: '#8FF09B' },
+      { left: '50%', top: '14%', delay: 980, color: '#FFA24D' },
+      { left: '34%', top: '34%', delay: 1260, color: '#C084FC' }
+    ];
+    for (var f = 0; f < spots.length; f++) {
+      var spot = spots[f];
+      var fw = document.createElement('span');
+      fw.className = 'firework';
+      fw.style.left = spot.left;
+      fw.style.top = spot.top;
+      var ring = document.createElement('i');
+      ring.className = 'fw-ring';
+      ring.style.borderColor = spot.color;
+      ring.style.animationDelay = spot.delay + 'ms';
+      fw.appendChild(ring);
+      var rays = 14;
+      for (var k = 0; k < rays; k++) {
+        var ray = document.createElement('i');
+        var angle = (Math.PI * 2 * k) / rays + (Math.random() - .5) * .25;
+        var dist = 56 + Math.random() * 54;
+        ray.className = k % 2 === 0 ? 'fw-shard' : '';
+        ray.style.background = k % 3 === 0 ? '#FFFFFF' : spot.color;
+        ray.style.setProperty('--dx', (Math.cos(angle) * dist).toFixed(1) + 'px');
+        ray.style.setProperty('--dy', (Math.sin(angle) * dist).toFixed(1) + 'px');
+        ray.style.setProperty('--ang', Math.round((angle * 180) / Math.PI) + 'deg');
+        ray.style.animationDelay = spot.delay + 'ms';
+        fw.appendChild(ray);
+      }
+      wrap.appendChild(fw);
+    }
+    container.appendChild(wrap);
+  }
+
   function showOverlay(kind, data) {
     resetPointerInput();
     overlay.hidden = false;
     overlay.dataset.kind = kind;
     overlay.innerHTML = overlayHTML(kind, data);
-    if (kind === 'win') addConfetti(overlay);
+    if (kind === 'win') {
+      addFireworks(overlay);
+      addConfetti(overlay);
+    }
   }
   function hideOverlay() {
     overlay.hidden = true;
@@ -705,7 +769,10 @@
     state.hearts--;
     renderHearts(true);
     var el = board.children[i];
-    if (el) restartAnimation(el, 'is-error', 650);
+    if (el) {
+      restartAnimation(el, 'is-error', 650);
+      burst(el, 'error');
+    }
     restartAnimation(boardWrap, 'is-shaking', 500);
     toast(conflict ? 'Too close! Cats need their personal space.' : 'Not quite — that spot leads to a dead end.');
     if (state.hearts <= 0) {
