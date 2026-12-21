@@ -166,66 +166,95 @@
     setTimeout(function () { el.classList.remove(className); }, ms);
   }
 
-  // A short shower of warm sparkles where a cat has just landed.
+  // A short shower of colourful sparkles and an expanding ring where a cat lands.
   function burst(el) {
     if (reduceMotion || !el) return;
     var wrap = document.createElement('span');
     wrap.className = 'burst';
-    for (var k = 0; k < 7; k++) {
+    var ring = document.createElement('i');
+    ring.className = 'ring';
+    wrap.appendChild(ring);
+    var sparkColors = ['#FFD84D', '#FF7AB6', '#6BE3FF', '#8FF09B', '#FFA24D', '#FFFFFF'];
+    for (var k = 0; k < 8; k++) {
       var s = document.createElement('i');
-      var angle = (Math.PI * 2 * k) / 7 + (Math.random() - .5) * .5;
-      var dist = 20 + Math.random() * 18;
+      var angle = (Math.PI * 2 * k) / 8 + (Math.random() - .5) * .4;
+      var dist = 24 + Math.random() * 20;
       s.style.setProperty('--dx', (Math.cos(angle) * dist).toFixed(1) + 'px');
       s.style.setProperty('--dy', (Math.sin(angle) * dist).toFixed(1) + 'px');
-      s.style.setProperty('--rot', Math.round(Math.random() * 180 - 90) + 'deg');
-      s.style.animationDelay = Math.round(Math.random() * 60) + 'ms';
+      s.style.setProperty('--rot', Math.round(Math.random() * 260 - 130) + 'deg');
+      s.style.animationDelay = Math.round(Math.random() * 50) + 'ms';
       if (k % 3 === 0) s.className = 'star';
+      else s.style.background = sparkColors[k % sparkColors.length];
       wrap.appendChild(s);
     }
     el.appendChild(wrap);
-    setTimeout(function () { if (wrap.parentNode) wrap.parentNode.removeChild(wrap); }, 900);
+    setTimeout(function () { if (wrap.parentNode) wrap.parentNode.removeChild(wrap); }, 800);
   }
 
-  // New boards arrive as a diagonal wave of cells.
+  // New boards arrive as a bouncy, tilted diagonal wave of rounded tiles.
   function animateReveal(n) {
     if (reduceMotion) return;
-    var step = n > 8 ? 16 : 26;
+    var step = n > 8 ? 16 : 28;
     for (var r = 0; r < n; r++) {
       for (var c = 0; c < n; c++) {
         waapi(board.children[r * n + c], [
-          { opacity: 0, transform: 'scale(.88) translateY(6px)' },
+          { opacity: 0, transform: 'scale(.68) rotate(-6deg) translateY(10px)' },
+          { opacity: 1, transform: 'scale(1.06) rotate(1.5deg) translateY(-1px)', offset: 0.72 },
           { opacity: 1, transform: 'none' }
         ], {
-          duration: 430,
+          duration: 460,
           delay: (r + c) * step,
-          easing: 'cubic-bezier(.2, .9, .3, 1.25)',
+          easing: 'cubic-bezier(.2, .95, .3, 1.25)',
           fill: 'backwards'
         });
       }
     }
   }
 
-  // A soft light wave travelling out along the row, column and neighbours of
+  // A smooth GPU-composited ripple wave along the row, column and neighbours of
   // a newly placed cat — a visual echo of the rules, not a board change.
   function pulseFrom(i) {
     if (reduceMotion || !state.puzzle) return;
     var n = state.puzzle.n;
+    var reg = state.puzzle.regions[i];
     var r0 = (i / n) | 0;
     var c0 = i % n;
+    var maxDist = n > 12 ? 5 : n;
     for (var r = 0; r < n; r++) {
       for (var c = 0; c < n; c++) {
         var j = r * n + c;
-        if (j === i) continue;
+        if (j === i || state.puzzle.regions[j] === reg) continue;
+        var dist = Math.max(Math.abs(r - r0), Math.abs(c - c0));
+        if (dist > maxDist) continue;
         var affected = r === r0 || c === c0 ||
           (Math.abs(r - r0) <= 1 && Math.abs(c - c0) <= 1);
         if (!affected) continue;
-        var dist = Math.max(Math.abs(r - r0), Math.abs(c - c0));
         waapi(board.children[j], [
-          { filter: 'brightness(1)' },
-          { filter: 'brightness(1.32)' },
-          { filter: 'brightness(1)' }
-        ], { duration: 460, delay: dist * 34, easing: 'ease-out' });
+          { transform: 'scale(1)', opacity: 1 },
+          { transform: 'scale(1.06)', opacity: .82 },
+          { transform: 'scale(1)', opacity: 1 }
+        ], { duration: 420, delay: dist * 30, easing: 'cubic-bezier(.2, 1.2, .4, 1)' });
       }
+    }
+  }
+
+  // A smooth bounce wave across the other tiles in a newly solved region.
+  function celebrateRegion(i) {
+    if (reduceMotion || !state.puzzle) return;
+    var p = state.puzzle;
+    var n = p.n;
+    var reg = p.regions[i];
+    var r0 = (i / n) | 0;
+    var c0 = i % n;
+    for (var j = 0; j < p.regions.length; j++) {
+      if (j === i || p.regions[j] !== reg) continue;
+      var dist = Math.abs(((j / n) | 0) - r0) + Math.abs((j % n) - c0);
+      if (n > 12 && dist > 6) continue;
+      waapi(board.children[j], [
+        { transform: 'scale(1)' },
+        { transform: 'scale(1.07)' },
+        { transform: 'scale(1)' }
+      ], { duration: 440, delay: Math.min(dist, 8) * 28, easing: 'cubic-bezier(.2, 1.3, .4, 1)' });
     }
   }
 
@@ -302,8 +331,8 @@
     var palette = [];
     for (var i = 0; i < count; i++) {
       var h = Math.round((offset + i * 137.508) % 360);
-      var s = 54 + (i % 3) * 7;
-      var l = 86 + (i % 2) * 3;
+      var s = 78 + (i % 3) * 8;
+      var l = 74 + (i % 2) * 5;
       palette.push('hsl(' + h + ' ' + s + '% ' + l + '%)');
     }
     return palette;
@@ -381,7 +410,13 @@
   function renderBoard() {
     var p = state.puzzle;
     var n = p.n;
+    var pad = n <= 6 ? 7 : n <= 9 ? 6 : n <= 12 ? 5 : n <= 16 ? 4 : 3;
+    var gap = n <= 6 ? 4.5 : n <= 9 ? 3.5 : n <= 12 ? 2.5 : n <= 16 ? 2 : 1.5;
+    var radius = n <= 6 ? 12 : n <= 9 ? 9 : n <= 12 ? 7 : n <= 16 ? 5.5 : 4;
     boardWrap.style.setProperty('--n', n);
+    boardWrap.style.setProperty('--board-pad', pad + 'px');
+    boardWrap.style.setProperty('--cell-gap', gap + 'px');
+    boardWrap.style.setProperty('--cell-radius', radius + 'px');
     boardZoom = 1;
     updateBoardSize();
     boardScroll.scrollLeft = 0;
@@ -603,15 +638,16 @@
     if (reduceMotion) return;
     var wrap = document.createElement('div');
     wrap.className = 'confetti';
-    var glyphs = ['🐾', '💛', '✨', '🐱', '🧡', '🐟', '🤍', '⭐'];
-    for (var i = 0; i < 26; i++) {
+    var glyphs = ['🐾', '💛', '✨', '🐱', '💖', '🐟', '🎉', '⭐', '🧡', '🌈'];
+    for (var i = 0; i < 34; i++) {
       var s = document.createElement('span');
       s.textContent = glyphs[i % glyphs.length];
       s.style.left = (2 + Math.random() * 94) + '%';
-      s.style.animationDuration = (2 + Math.random() * 2.2) + 's';
-      s.style.animationDelay = (Math.random() * 1.1) + 's';
-      s.style.fontSize = (13 + Math.random() * 16) + 'px';
+      s.style.animationDuration = (2.1 + Math.random() * 2.4) + 's';
+      s.style.animationDelay = (Math.random() * 1.2) + 's';
+      s.style.fontSize = (14 + Math.random() * 16) + 'px';
       s.style.setProperty('--spin', Math.round(180 + Math.random() * 540) + 'deg');
+      s.style.setProperty('--sway', Math.round((Math.random() - .5) * 60) + 'px');
       wrap.appendChild(s);
     }
     container.appendChild(wrap);
@@ -692,6 +728,7 @@
     state.catsPlaced++;
     renderCatCount();
     bump(catCountEl);
+    celebrateRegion(i);
     if (state.autoMarkEnabled) recomputeAutoMarks();
     else pulseFrom(i);
     checkWin();
@@ -712,6 +749,17 @@
     stopTimer();
     state.finished = true;
     boardWrap.classList.add('is-won');
+    if (!reduceMotion && board.children) {
+      var danceIdx = 0;
+      for (var d = 0; d < state.cells.length; d++) {
+        if (state.cells[d] === CAT && board.children[d]) {
+          board.children[d].classList.add('is-win-dance');
+          var catSvg = board.children[d].querySelector ? board.children[d].querySelector('.cat-svg') : null;
+          if (catSvg) catSvg.style.animationDelay = (danceIdx * 70) + 'ms';
+          danceIdx++;
+        }
+      }
+    }
     bump(bestEl);
     var isNew = saveBest(state.size, state.elapsed);
     var reward = Progression.complete({
