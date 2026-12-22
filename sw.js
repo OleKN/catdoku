@@ -1,5 +1,5 @@
 /* Cache-first service worker: Mewdoku works fully offline once installed. */
-var CACHE = 'mewdoku-v13';
+var CACHE = 'mewdoku-v14';
 var ASSETS = [
   './',
   './index.html',

@@ -349,19 +349,34 @@
     var count = Math.max(n + 4, 14);
     var offset = seed % 360;
     var palette = [];
+    var lights = [69, 75, 80];
     for (var i = 0; i < count; i++) {
       var h = Math.round((offset + i * 137.508) % 360);
-      var s = 78 + (i % 3) * 8;
-      var l = 74 + (i % 2) * 5;
+      var s = 84 + (i % 3) * 7;
+      var l = lights[i % lights.length];
       palette.push('hsl(' + h + ' ' + s + '% ' + l + '%)');
     }
     return palette;
   }
 
-  // Greedy graph colouring so neighbouring regions never share a hue.
+  function parseHsl(str) {
+    var m = str.match(/hsl\(\s*([\d.]+)\s+([\d.]+)%\s+([\d.]+)%\s*\)/);
+    return m ? { h: Number(m[1]), s: Number(m[2]), l: Number(m[3]) } : { h: 0, s: 0, l: 75 };
+  }
+
+  function colorDist(a, b) {
+    var dh = Math.abs(a.h - b.h);
+    if (dh > 180) dh = 360 - dh;
+    var dl = Math.abs(a.l - b.l);
+    return dh + dl * 2.4;
+  }
+
+  // Distance-aware graph colouring so neighbouring (and diagonally touching)
+  // regions are separated as far as possible in hue and lightness.
   function assignColors(n, regions, palette) {
     var adj = [];
-    for (var i = 0; i < n; i++) adj.push(new Set());
+    var diagAdj = [];
+    for (var i = 0; i < n; i++) { adj.push(new Set()); diagAdj.push(new Set()); }
     for (var r = 0; r < n; r++) {
       for (var c = 0; c < n; c++) {
         var k = regions[r * n + c];
@@ -373,10 +388,26 @@
           var kr = regions[r * n + c + 1];
           if (kr !== k) { adj[k].add(kr); adj[kr].add(k); }
         }
+        if (r + 1 < n && c + 1 < n) {
+          var kdr = regions[(r + 1) * n + c + 1];
+          if (kdr !== k && !adj[k].has(kdr)) { diagAdj[k].add(kdr); diagAdj[kdr].add(k); }
+        }
+        if (r + 1 < n && c > 0) {
+          var kdl = regions[(r + 1) * n + c - 1];
+          if (kdl !== k && !adj[k].has(kdl)) { diagAdj[k].add(kdl); diagAdj[kdl].add(k); }
+        }
       }
     }
+
+    var meta = palette.map(parseHsl);
+    var distMat = new Array(palette.length);
+    for (var a = 0; a < palette.length; a++) {
+      distMat[a] = new Float64Array(palette.length);
+      for (var b = 0; b < palette.length; b++) distMat[a][b] = colorDist(meta[a], meta[b]);
+    }
+
     var order = Array.from({ length: n }, function (_, i) { return i; });
-    order.sort(function (a, b) { return adj[b].size - adj[a].size; });
+    order.sort(function (x, y) { return adj[y].size - adj[x].size; });
 
     var color = new Array(n).fill(-1);
     var colored = new Uint8Array(n);
@@ -384,21 +415,67 @@
 
     for (var o = 0; o < order.length; o++) {
       var region = order[o];
-      var forbidden = new Set();
-      adj[region].forEach(function (j) { if (colored[j]) forbidden.add(color[j]); });
-      var pick = -1;
+      var bestPick = 0;
+      var bestScore = -Infinity;
       for (var p = 0; p < palette.length; p++) {
-        if (!forbidden.has(p) && !used[p]) { pick = p; break; }
+        var minAdj = 999;
+        var minDiag = 999;
+        var sameAdj = false;
+        adj[region].forEach(function (j) {
+          if (!colored[j]) return;
+          if (color[j] === p) sameAdj = true;
+          var d = distMat[p][color[j]];
+          if (d < minAdj) minAdj = d;
+        });
+        diagAdj[region].forEach(function (j) {
+          if (!colored[j]) return;
+          var d = distMat[p][color[j]];
+          if (d < minDiag) minDiag = d;
+        });
+        if (sameAdj) continue;
+        // Strongly maximize minimum orthogonal separation, then diagonal, and
+        // prefer unused palette entries so every region feels unique.
+        var score = minAdj * 10 + Math.min(minDiag, 90) * 1.6 + (used[p] ? 0 : 12);
+        if (score > bestScore) { bestScore = score; bestPick = p; }
       }
-      if (pick < 0) {
-        for (var q = 0; q < palette.length; q++) {
-          if (!forbidden.has(q)) { pick = q; break; }
+      color[region] = bestPick;
+      colored[region] = 1;
+      used[bestPick] = 1;
+    }
+
+    // Quick local swap polish to widen the closest adjacent pair on big boards.
+    function worstAt(rIdx, cIdx) {
+      var worst = 999;
+      adj[rIdx].forEach(function (j) {
+        var d = distMat[cIdx][color[j]];
+        if (d < worst) worst = d;
+      });
+      diagAdj[rIdx].forEach(function (j) {
+        var d = distMat[cIdx][color[j]] + 18;
+        if (d < worst) worst = d;
+      });
+      return worst;
+    }
+    for (var pass = 0; pass < 3; pass++) {
+      var improved = false;
+      for (var u = 0; u < n; u++) {
+        var curW = worstAt(u, color[u]);
+        if (curW >= 62) continue;
+        for (var v = 0; v < n; v++) {
+          if (v === u || adj[u].has(v)) continue;
+          var cu = color[u], cv = color[v];
+          var before = Math.min(curW, worstAt(v, cv));
+          color[u] = cv; color[v] = cu;
+          var after = Math.min(worstAt(u, cv), worstAt(v, cu));
+          if (after > before + 0.5) {
+            curW = worstAt(u, color[u]);
+            improved = true;
+          } else {
+            color[u] = cu; color[v] = cv;
+          }
         }
       }
-      if (pick < 0) pick = 0;
-      color[region] = pick;
-      colored[region] = 1;
-      used[pick] = 1;
+      if (!improved) break;
     }
     return color;
   }
