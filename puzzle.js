@@ -292,7 +292,7 @@
   // is supplied by the region, so the rest of the row can be crossed out.
   // "Adjacency conflict": a candidate cat that would leave the row above or
   // below with no legal column must be crossed out.
-  function propagate(state, ctx) {
+  function propagate(state, ctx, metrics) {
     var units = ctx.units;
     var guard = 0;
 
@@ -338,10 +338,17 @@
       } while (placedAny);
 
       // --- pointing --------------------------------------------------------
-      if (pointing(state, ctx)) changed = true;
+      if (pointing(state, ctx)) {
+        changed = true;
+        if (metrics) metrics.pointingHits++;
+      }
       // --- adjacency conflict ---------------------------------------------
-      if (adjacencyConflict(state, ctx)) changed = true;
+      if (adjacencyConflict(state, ctx)) {
+        changed = true;
+        if (metrics) metrics.adjacencyHits++;
+      }
 
+      if (changed && metrics) metrics.waves++;
       if (!changed) return true;
     }
   }
@@ -462,14 +469,17 @@
       trials: 0,
       rounds: 0,
       catsBeforeTrials: 0,
-      bans: 0
+      bans: 0,
+      pointingHits: 0,
+      adjacencyHits: 0,
+      waves: 0
     };
     var guard = 0;
     var startedTrials = false;
 
     while (true) {
       if (++guard > 200) return stats;
-      if (!propagate(state, ctx)) return stats;
+      if (!propagate(state, ctx, stats)) return stats;
       if (!startedTrials) {
         stats.catsBeforeTrials = state.placed;
         startedTrials = true;
@@ -590,56 +600,92 @@
   /*
    * Random flood-filled regions need a hill-climbing search to become unique,
    * and that search stops scaling past ~12x12. For big boards we instead BUILD
-   * a puzzle around a guaranteed chain of forced moves.
-   *
-   * Reveal order is rows 0..n-1. Just before cat k is placed, every cell in
-   * rows 0..k-1 is banned (those rows already hold cats) and every cell in a
-   * column p[0..k-1] is banned (those columns already hold cats). So a cell
-   * (r,c) is certainly impossible at step k when r < k or c is a used column.
-   *
-   * Region k is grown by a randomised BFS from its own cat through exactly
-   * those cells. The cat itself is never banned (cats don't share rows,
-   * columns, regions or corners), so region k has precisely one legal square
-   * left at step k: it is a forced naked single. Repeating gives all n cats,
-   * which also proves the solution is unique.
+   * a puzzle around a guaranteed chain of forced moves in a RANDOM reveal
+   * order (not top-to-bottom), including 8-neighbour diagonal bans, and then
+   * run a fast boundary-swap hardening pass that grows tiny starter regions,
+   * breaks up giant blobs, and raises pointing / adjacency-conflict deductions
+   * while keeping analyzeLogic(..., true).ok === true (which proves uniqueness
+   * and zero-guess solvability).
    */
-  function constructRegions(n, solution, rng) {
+  function constructRegions(n, solution, rng, order) {
     var size = n * n;
     var region = new Int8Array(size).fill(-1);
     var isCat = new Uint8Array(size);
-    var colOwner = new Int32Array(n);   // colOwner[c] = row whose cat sits in column c
-    var catCells = [];
-    var r, i;
+    var stepOfRow = new Int32Array(n);
+    var stepOfCol = new Int32Array(n);
+    var catCells = new Int32Array(n);
+    var r, c, i, k;
 
-    for (r = 0; r < n; r++) {
-      colOwner[solution[r]] = r;
-      var idx = r * n + solution[r];
-      isCat[idx] = 1;
-      catCells.push(idx);
+    if (!order) {
+      // Non-edge reveal orders so big boards can never be solved by sweeping
+      // from one edge to the opposite edge:
+      //   0: corners-in
+      //   1: center-out
+      //   2: top+bottom pinch toward the middle
+      //   3: left+right pinch toward the middle
+      //   4: middle-out toward top+bottom
+      var mode = Math.floor(rng() * 5);
+      var mid = (n - 1) / 2;
+      order = Array.from({ length: n }, function (_, idx) { return idx; });
+      var key = new Float64Array(n);
+      for (k = 0; k < n; k++) {
+        var col = solution[k];
+        if (mode === 0) key[k] = -Math.hypot(k - mid, col - mid) + (rng() - 0.5) * 2;
+        else if (mode === 1) key[k] = Math.hypot(k - mid, col - mid) + (rng() - 0.5) * 2;
+        else if (mode === 2) key[k] = Math.min(k, n - 1 - k) + (rng() - 0.5) * 1.5;
+        else if (mode === 3) key[k] = Math.min(col, n - 1 - col) + (rng() - 0.5) * 1.5;
+        else key[k] = -Math.min(k, n - 1 - k) + (rng() - 0.5) * 1.5;
+      }
+      order.sort(function (a, b) { return key[a] - key[b]; });
     }
-    // A non-cat cell (r,c) is impossible at step k when k > r (its row already
-    // has a cat) or k > colOwner[c] (its column already has a cat). So it may
-    // join region k only when k > min(r, colOwner[c]).
+
+    for (k = 0; k < n; k++) {
+      r = order[k];
+      c = solution[r];
+      stepOfRow[r] = k;
+      stepOfCol[c] = k;
+      var idx = r * n + c;
+      isCat[idx] = 1;
+      catCells[k] = idx;
+    }
+
+    // A non-cat cell (r,c) is impossible at step k when:
+    //   - its row already holds a cat (k > stepOfRow[r])
+    //   - its column already holds a cat (k > stepOfCol[c])
+    //   - any 8-neighbour cell already holds a cat (k > stepOfRow[nr])
     var limit = new Int32Array(size);
-    for (i = 0; i < size; i++) limit[i] = Math.min((i / n) | 0, colOwner[i % n]);
+    for (i = 0; i < size; i++) {
+      r = (i / n) | 0;
+      c = i % n;
+      var lim = stepOfRow[r] < stepOfCol[c] ? stepOfRow[r] : stepOfCol[c];
+      for (var dr = -1; dr <= 1; dr++) {
+        var nr = r + dr;
+        if (nr < 0 || nr >= n) continue;
+        var nc = solution[nr];
+        if (Math.abs(nc - c) <= 1 && stepOfRow[nr] < lim) {
+          lim = stepOfRow[nr];
+        }
+      }
+      limit[i] = lim;
+    }
 
     var sizes = new Int32Array(n);
     var frontier = [];
-    for (var k = 0; k < n; k++) {
+    for (k = 0; k < n; k++) {
       region[catCells[k]] = k;
       sizes[k] = 1;
       frontier.push({ cell: catCells[k], k: k });
     }
     var remaining = size - n;
-    var guard = size * 10;
+    var guard = size * 16;
 
-    // Randomised multi-source flood fill: every region stays connected (it only
-    // ever grows from one of its own cells) and every claimed cell is chain-safe.
+    // Randomised, strongly size-balanced multi-source flood fill: every region
+    // stays connected and every claimed cell is chain-safe.
     while (remaining > 0 && guard-- > 0 && frontier.length) {
       var total = 0;
       var weights = new Float64Array(frontier.length);
       for (var f = 0; f < frontier.length; f++) {
-        var w = 1 / Math.pow(sizes[frontier[f].k], 1.3);
+        var w = 1 / Math.pow(sizes[frontier[f].k], 1.4);
         weights[f] = w;
         total += w;
       }
@@ -669,35 +715,61 @@
       frontier.push({ cell: chosen, k: entry.k });
     }
 
-    // Region n-1 may claim any non-cat cell. Let it absorb whatever is left by
-    // growing from its own cells, so it stays connected too.
+    // Absorb leftovers into the smallest adjacent chain-safe region so early
+    // and middle regions grow instead of dumping everything into n-1.
+    if (remaining > 0) {
+      var changed = true;
+      while (remaining > 0 && changed) {
+        changed = false;
+        for (i = 0; i < size; i++) {
+          if (region[i] !== -1) continue;
+          var near = orthogonal(i, n);
+          var bestK = -1;
+          var bestSize = Infinity;
+          for (var b = 0; b < near.length; b++) {
+            var kk = region[near[b]];
+            if (kk !== -1 && kk > limit[i] && sizes[kk] < bestSize) {
+              bestK = kk;
+              bestSize = sizes[kk];
+            }
+          }
+          if (bestK >= 0) {
+            region[i] = bestK;
+            sizes[bestK]++;
+            remaining--;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    // Final fallback: region n-1 can safely own any non-cat cell.
     if (remaining > 0) {
       var queue = [];
       for (i = 0; i < size; i++) if (region[i] === n - 1) queue.push(i);
       for (var head = 0; head < queue.length; head++) {
-        var near = orthogonal(queue[head], n);
-        for (var b = 0; b < near.length; b++) {
-          var q = near[b];
+        var nearQ = orthogonal(queue[head], n);
+        for (var bq = 0; bq < nearQ.length; bq++) {
+          var q = nearQ[bq];
           if (region[q] !== -1 || isCat[q]) continue;
           region[q] = n - 1;
+          sizes[n - 1]++;
           queue.push(q);
           remaining--;
         }
       }
     }
-    // Final fallback: prefer a chain-safe region the cell actually touches so
-    // it stays connected; only a fully enclosed cell becomes a tiny island.
     for (i = 0; i < size; i++) {
       if (region[i] !== -1) continue;
       var near2 = orthogonal(i, n);
       var chosenRegion = -1;
       for (var b2 = 0; b2 < near2.length; b2++) {
-        var kk = region[near2[b2]];
-        if (kk > limit[i] && kk > chosenRegion) chosenRegion = kk;
+        var kk2 = region[near2[b2]];
+        if (kk2 > limit[i] && kk2 > chosenRegion) chosenRegion = kk2;
       }
       region[i] = chosenRegion >= 0 ? chosenRegion : n - 1;
     }
-    return region;
+    return { regions: region, order: order };
   }
 
   function connectedComponents(n, regions, k) {
@@ -728,13 +800,37 @@
   // Region n-1 can own any non-cat cell (everything is banned by step n-1), so
   // re-homing a cell there is always chain-safe. Use that to stitch every
   // island back to a region's main body along a short path.
-  function repairRegions(n, regions, solution) {
+  function repairRegions(n, regions, solution, order) {
     var size = n * n;
     var last = n - 1;
-    var catLast = last * n + solution[last];
-    var pass, i, k, x, c, y;
+    var lastRow = order ? order[last] : last;
+    var catLast = lastRow * n + solution[lastRow];
+    var isCat = new Uint8Array(size);
+    var stepOfRow = new Int32Array(n);
+    var stepOfCol = new Int32Array(n);
+    var r, c0, pass, i, k, x, c, y;
+    for (k = 0; k < n; k++) {
+      r = order ? order[k] : k;
+      c0 = solution[r];
+      stepOfRow[r] = k;
+      stepOfCol[c0] = k;
+      isCat[r * n + c0] = 1;
+    }
+    var limit = new Int32Array(size);
+    for (i = 0; i < size; i++) {
+      r = (i / n) | 0;
+      c0 = i % n;
+      var lim = stepOfRow[r] < stepOfCol[c0] ? stepOfRow[r] : stepOfCol[c0];
+      for (var dr = -1; dr <= 1; dr++) {
+        var nr = r + dr;
+        if (nr < 0 || nr >= n) continue;
+        if (Math.abs(solution[nr] - c0) <= 1 && stepOfRow[nr] < lim) lim = stepOfRow[nr];
+      }
+      limit[i] = lim;
+    }
 
     for (pass = 0; pass < 24; pass++) {
+      var changed = false;
       var comps = connectedComponents(n, regions, last);
       var main = comps[0];
       for (c = 0; c < comps.length; c++) {
@@ -743,7 +839,24 @@
       var mainSet = new Uint8Array(size);
       for (x = 0; x < main.length; x++) mainSet[main[x]] = 1;
 
-      // BFS over the whole grid from region n-1's main body, with parents.
+      // First try absorbing stray last-region cells directly into an adjacent
+      // chain-safe region — avoids slashing paths through healthy territories.
+      for (i = 0; i < size; i++) {
+        if (regions[i] !== last || mainSet[i]) continue;
+        var near = orthogonal(i, n);
+        var bestK = -1;
+        for (var a0 = 0; a0 < near.length; a0++) {
+          var kk = regions[near[a0]];
+          if (kk !== last && kk > limit[i]) { bestK = kk; break; }
+        }
+        if (bestK >= 0) {
+          regions[i] = bestK;
+          changed = true;
+        }
+      }
+      if (changed) continue;
+
+      // BFS over non-cat cells from region n-1's main body, with parents.
       var parent = new Int32Array(size).fill(-1);
       var queue = [];
       for (x = 0; x < main.length; x++) {
@@ -753,33 +866,34 @@
       for (var head = 0; head < queue.length; head++) {
         var nb = orthogonal(queue[head], n);
         for (var a = 0; a < nb.length; a++) {
-          if (parent[nb[a]] === -1) {
-            parent[nb[a]] = queue[head];
-            queue.push(nb[a]);
+          var nj = nb[a];
+          if (parent[nj] === -1 && (!isCat[nj] || regions[nj] === last)) {
+            parent[nj] = queue[head];
+            queue.push(nj);
           }
         }
       }
 
-      var changed = false;
-      // Re-home stray n-1 cells and the path leading back to the main body.
+      // Re-home remaining stray n-1 cells and the path leading back to the main body.
       for (i = 0; i < size; i++) {
         if (regions[i] !== last || mainSet[i]) continue;
         var j = i;
-        while (!mainSet[j]) {
+        while (j >= 0 && !mainSet[j]) {
           regions[j] = last;
           changed = true;
           j = parent[j];
         }
       }
-      // Islands of any other region join n-1 (always chain-safe); the next
-      // pass stitches those in too.
+      // Islands of any other region join an adjacent chain-safe region or n-1.
       for (k = 0; k < last; k++) {
         var cs = connectedComponents(n, regions, k);
         if (cs.length <= 1) continue;
-        var biggest = cs[0];
-        for (c = 1; c < cs.length; c++) if (cs[c].length > biggest.length) biggest = cs[c];
+        var kRow = order ? order[k] : k;
+        var catK = kRow * n + solution[kRow];
+        var keep = cs[0];
+        for (c = 0; c < cs.length; c++) if (cs[c].indexOf(catK) >= 0) keep = cs[c];
         for (c = 0; c < cs.length; c++) {
-          if (cs[c] === biggest) continue;
+          if (cs[c] === keep) continue;
           for (y = 0; y < cs[c].length; y++) {
             regions[cs[c][y]] = last;
             changed = true;
@@ -798,50 +912,164 @@
   }
 
   // Direct O(n^2) proof that every non-cat cell of region k is impossible at
-  // step k. That forces each cat in turn, which proves a unique solution
-  // without the (very slow at this size) exhaustive solver.
-  function verifyChain(n, regions, solution) {
-    var colOwner = new Int32Array(n);
+  // step k (using the region's reveal order and 8-neighbour bans).
+  function verifyChain(n, regions, solution, order) {
+    var stepOfRow = new Int32Array(n);
+    var stepOfCol = new Int32Array(n);
     var perRegion = new Int32Array(n);
-    var r, i;
-    for (r = 0; r < n; r++) {
-      colOwner[solution[r]] = r;
-      perRegion[regions[r * n + solution[r]]]++;
+    var r, c, i, k;
+    for (k = 0; k < n; k++) {
+      r = order ? order[k] : k;
+      c = solution[r];
+      stepOfRow[r] = k;
+      stepOfCol[c] = k;
+      perRegion[regions[r * n + c]]++;
     }
-    for (r = 0; r < n; r++) {
-      if (perRegion[r] !== 1) return false;
-      var catCell = r * n + solution[r];
-      if (regions[catCell] !== r) return false;
+    for (k = 0; k < n; k++) {
+      if (perRegion[k] !== 1) return false;
+      r = order ? order[k] : k;
+      if (regions[r * n + solution[r]] !== k) return false;
     }
     for (i = 0; i < n * n; i++) {
-      if (i === ((i / n) | 0) * n + solution[(i / n) | 0]) continue; // a cat cell
-      var k = regions[i];
       var row = (i / n) | 0;
-      var c = i % n;
-      if (!(k > row || k > colOwner[c])) return false;
+      var col = i % n;
+      if (col === solution[row]) continue; // a cat cell
+      var rk = regions[i];
+      if (rk > stepOfRow[row] || rk > stepOfCol[col]) continue;
+      var adjSafe = false;
+      for (var dr = -1; dr <= 1; dr++) {
+        var nr = row + dr;
+        if (nr < 0 || nr >= n) continue;
+        if (Math.abs(solution[nr] - col) <= 1 && rk > stepOfRow[nr]) {
+          adjSafe = true;
+          break;
+        }
+      }
+      if (!adjSafe) return false;
     }
     return true;
+  }
+
+  // Post-construction boundary-swap pass: grows tiny 1-cell/2-cell starters,
+  // shrinks oversized blobs, and keeps only moves that remain 100% solvable by
+  // pure deduction (analyzeLogic(..., true).ok === true, which also proves
+  // uniqueness without guessing).
+  function hardenRegions(n, regions, solution, rng, order) {
+    var size = n * n;
+    var isCat = new Uint8Array(size);
+    var seeds = new Int32Array(n);
+    var k, i, a;
+    for (k = 0; k < n; k++) {
+      var r = order[k];
+      var cell = r * n + solution[r];
+      isCat[cell] = 1;
+      seeds[k] = cell;
+    }
+    var sizes = new Int32Array(n);
+    for (i = 0; i < size; i++) sizes[regions[i]]++;
+
+    var maxRegion = Math.ceil(n * 1.9);
+    var budget = Math.min(260, n * 14);
+    var curStats = analyzeLogic(n, regions, solution, true);
+    if (!curStats.ok) return curStats;
+
+    var curHardness = curStats.pointingHits * 15 + curStats.adjacencyHits * 25 + curStats.waves * 2;
+    var curOpenings = 0;
+    for (k = 0; k < n; k++) curOpenings += 1 / sizes[k];
+
+    for (var step = 0; step < budget; step++) {
+      // Collect boundary cells where src -> dst helps balance sizes or grow tiny regions.
+      var candidates = [];
+      for (i = 0; i < size; i++) {
+        if (isCat[i]) continue;
+        var src = regions[i];
+        if (sizes[src] <= 2) continue;
+        var nb = orthogonal(i, n);
+        for (a = 0; a < nb.length; a++) {
+          var dst = regions[nb[a]];
+          if (dst === src) continue;
+          if (sizes[dst] >= maxRegion && sizes[src] < maxRegion) continue;
+          // Strongly prioritise feeding tiny regions (1..3 cells) or shrinking blobs.
+          if (sizes[dst] <= 3 || sizes[dst] < sizes[src]) {
+            candidates.push([i, src, dst]);
+          }
+        }
+      }
+      if (!candidates.length) break;
+
+      var mv = candidates[Math.floor(rng() * candidates.length)];
+      var cellIdx = mv[0], sReg = mv[1], dReg = mv[2];
+      if (!connectedRegion(n, regions, sReg, cellIdx, seeds[sReg])) continue;
+
+      regions[cellIdx] = dReg;
+      sizes[sReg]--;
+      sizes[dReg]++;
+
+      var nextStats = analyzeLogic(n, regions, solution, true);
+      if (!nextStats.ok) {
+        regions[cellIdx] = sReg;
+        sizes[sReg]++;
+        sizes[dReg]--;
+        continue;
+      }
+
+      var nextHardness = nextStats.pointingHits * 15 + nextStats.adjacencyHits * 25 + nextStats.waves * 2;
+      var nextOpenings = 0;
+      for (k = 0; k < n; k++) nextOpenings += 1 / sizes[k];
+
+      var improved =
+        (nextOpenings < curOpenings - 0.02 && nextHardness >= curHardness - 10) ||
+        (nextHardness > curHardness && nextOpenings <= curOpenings + 0.05) ||
+        (sizes[dReg] <= sizes[sReg] && rng() < 0.35);
+
+      if (improved) {
+        curStats = nextStats;
+        curHardness = nextHardness;
+        curOpenings = nextOpenings;
+      } else {
+        regions[cellIdx] = sReg;
+        sizes[sReg]++;
+        sizes[dReg]--;
+      }
+    }
+    return curStats;
   }
 
   function generateLarge(n, options) {
     options = options || {};
     var rng = options.rng || Math.random;
-    var attempts = options.maxAttempts || 12;
+    var attempts = options.maxAttempts || 80;
     var deadline = Date.now() + (options.timeBudgetMs || 8000);
     var candidates = [];
     var quality = Math.max(1, Math.min(8, options.quality || 3));
+    var maxAllowed = Math.ceil(n * 2.6);
 
     for (var a = 1; a <= attempts; a++) {
       if (Date.now() > deadline) break;
       var solution = randomSolution(n, rng);
       if (!solution) continue;
-      var regions = constructRegions(n, solution, rng);
-      repairRegions(n, regions, solution);
+      var built = constructRegions(n, solution, rng);
+      var regions = built.regions;
+      var order = built.order;
+      repairRegions(n, regions, solution, order);
       if (!allConnected(n, regions)) continue;
       if (!validRegions(n, regions, solution)) continue;
-      if (!verifyChain(n, regions, solution)) continue;
-      var stats = analyzeLogic(n, regions, solution, true);
+      if (!verifyChain(n, regions, solution, order)) continue;
+      // Reject lopsided boards caused by repair cascading so regions stay
+      // balanced and organic; relax the cap only as a late fallback.
+      var sz = new Int32Array(n);
+      var biggest = 0;
+      for (var si = 0; si < regions.length; si++) {
+        var nextSz = ++sz[regions[si]];
+        if (nextSz > biggest) biggest = nextSz;
+      }
+      if (a <= Math.floor(attempts * 0.75) && biggest > maxAllowed) continue;
+      // Harden the constructed board by growing tiny starters and adding real
+      // pointing / adjacency-conflict deductions while preserving logic proof.
+      var stats = hardenRegions(n, regions, solution, rng, order);
       if (!stats.ok) continue;
+      if (!allConnected(n, regions)) continue;
+      if (!validRegions(n, regions, solution)) continue;
       var puzzle = {
         n: n,
         regions: Array.from(regions),
@@ -862,11 +1090,15 @@
   function difficultyScore(puzzle) {
     var counts = new Int32Array(puzzle.n);
     for (var i = 0; i < puzzle.regions.length; i++) counts[puzzle.regions[i]]++;
-    // Fewer small territories mean fewer obvious starting cats, even on
-    // constructive boards that never need trial elimination.
+    // Fewer small territories mean fewer obvious starting cats, and pointing /
+    // adjacency hits reflect real deductive effort on both small and large boards.
     var openings = 0;
     for (var k = 0; k < counts.length; k++) openings += 1 / counts[k];
-    return puzzle.stats.rounds * 1000 + puzzle.stats.trials * 10 - openings;
+    var pointing = puzzle.stats.pointingHits || 0;
+    var adjacency = puzzle.stats.adjacencyHits || 0;
+    var waves = puzzle.stats.waves || 0;
+    return puzzle.stats.rounds * 1000 + puzzle.stats.trials * 10 +
+      pointing * 15 + adjacency * 25 + waves * 2 - openings * 10;
   }
 
   function selectDifficulty(candidates, tier) {
